@@ -168,6 +168,62 @@ def _pad_topk(indices, topk):
     )
 
 
+def _merge_indexer_topk(previous_scores, previous_ids, scores, key_begin, topk):
+    """Merge a tile in compact-id order. Equal scores keep smaller compact ids."""
+    ids = torch.arange(key_begin, key_begin + scores.shape[-1], device=scores.device)
+    ids = ids.expand_as(scores)
+    if previous_scores is not None:
+        # Previous winners precede all keys in this tile and are already tie-ordered.
+        scores = torch.cat((previous_scores, scores), dim=-1)
+        ids = torch.cat((previous_ids, ids), dim=-1)
+    order = torch.argsort(scores, dim=-1, descending=True, stable=True)[..., :topk]
+    return scores.gather(-1, order), ids.gather(-1, order)
+
+
+def _dense_index_chunks(
+    query, key, weight, positions, block_end, valid_blocks, topk,
+    query_chunk_size, head_chunk_size, key_chunk_size, query_sample=None, block_sample=None,
+):
+    # query: [..., Q, H, D], key: [..., K, D]. Only BSND has a batch axis.
+    query_count, head_count = query.shape[-3:-1]
+    key_count = key.shape[-2]
+    result = torch.full((*positions.shape, topk), -1, dtype=torch.int32, device=query.device)
+    if key_count == 0 or query_count == 0:
+        return result
+
+    # The legacy dense path reuses one FP32 copy across all query chunks.
+    if not key_chunk_size:
+        key = key.float()
+    take = min(topk, key_count)
+    key_step = key_chunk_size or key_count
+    for q0 in range(0, query_count, query_chunk_size):
+        q1 = min(q0 + query_chunk_size, query_count)
+        q = query[..., q0:q1, :, :].float()
+        w = weight[..., q0:q1, :].float()
+        query_end = (positions[..., q0:q1] + 1).unsqueeze(-1)
+        best_scores = best_ids = None
+        for k0 in range(0, key_count, key_step):
+            k1 = min(k0 + key_step, key_count)
+            kt = key[..., k0:k1, :].float().transpose(-1, -2)
+            if key.dim() == 3:
+                kt = kt.unsqueeze(1)
+            scores = q.new_zeros((*query_end.shape[:-1], k1 - k0))
+            for h0 in range(0, head_count, head_chunk_size):
+                h1 = min(h0 + head_chunk_size, head_count)
+                logits = torch.matmul(q[..., h0:h1, :], kt)
+                scores.add_((torch.relu(logits) * w[..., h0:h1].unsqueeze(-1)).sum(dim=-2))
+            visible = valid_blocks[k0:k1] & (block_end[k0:k1] <= query_end)
+            if query_sample is not None:
+                visible = visible & (query_sample[q0:q1, None] == block_sample[k0:k1])
+            scores.masked_fill_(~visible, float("-inf"))
+            if key_chunk_size:
+                best_scores, best_ids = _merge_indexer_topk(best_scores, best_ids, scores, k0, take)
+            else:
+                best_scores, best_ids = torch.topk(scores, take, dim=-1)
+        result[..., q0:q1, :take] = best_ids.masked_fill(~torch.isfinite(best_scores), -1).to(torch.int32)
+    return result
+
+
 def _dense_index_tnd(
     query_index,
     key_index,
@@ -179,6 +235,7 @@ def _dense_index_tnd(
     topk,
     query_chunk_size,
     head_chunk_size,
+    key_chunk_size,
 ):
     if query_index.dim() == 4:
         query = flatten_deepseek_v4_cp_tensor_to_tnd(query_index, seq_dim=0, batch_dim=1)
@@ -205,40 +262,15 @@ def _dense_index_tnd(
     cu = normalize_cu_seqlens(cu_seqlens_global, device).to(dtype=torch.long)
     if positions.numel() != query.shape[0] or starts.numel() != key_index.shape[0]:
         raise ValueError("TND dense Indexer tensors do not match CP metadata.")
-    result = torch.full((query.shape[0], int(topk)), -1, dtype=torch.int32, device=device)
-    if starts.numel() == 0:
-        return result
-
-    key = key_index[:, 0, :].float()
     block_end = starts + int(compression_ratio)
     block_sample = torch.searchsorted(cu, starts, right=True) - 1
     block_end_sample = torch.searchsorted(cu, block_end - 1, right=True) - 1
     valid_blocks = (block_sample >= 0) & (block_sample < cu.numel() - 1) & (block_sample == block_end_sample)
-    actual_topk = min(int(topk), key.shape[0])
-    for begin in range(0, query.shape[0], int(query_chunk_size)):
-        end = min(begin + int(query_chunk_size), query.shape[0])
-        scores = torch.zeros((end - begin, key.shape[0]), dtype=torch.float32, device=device)
-        for head_begin in range(0, query.shape[1], int(head_chunk_size)):
-            head_end = min(head_begin + int(head_chunk_size), query.shape[1])
-            logits = torch.matmul(
-                query[begin:end, head_begin:head_end].float(),
-                key.transpose(0, 1),
-            )
-            scores.add_((torch.relu(logits) * weight[begin:end, head_begin:head_end].unsqueeze(-1)).sum(dim=1))
-        q_sample = torch.searchsorted(cu, positions[begin:end], right=True) - 1
-        visible = (
-            valid_blocks.view(1, -1)
-            & (q_sample.view(-1, 1) >= 0)
-            & (q_sample.view(-1, 1) < cu.numel() - 1)
-            & (block_sample.view(1, -1) == q_sample.view(-1, 1))
-            & (block_end.view(1, -1) <= (positions[begin:end] + 1).view(-1, 1))
-        )
-        scores.masked_fill_(~visible, float("-inf"))
-        if actual_topk:
-            values, indices = torch.topk(scores, actual_topk, dim=-1)
-            indices = torch.where(torch.isfinite(values), indices, indices.new_full((), -1))
-            result[begin:end, :actual_topk] = indices.to(torch.int32)
-    return result
+    query_sample = torch.searchsorted(cu, positions, right=True) - 1
+    return _dense_index_chunks(
+        query, key_index[:, 0, :], weight, positions, block_end, valid_blocks, topk,
+        query_chunk_size, head_chunk_size, key_chunk_size, query_sample, block_sample,
+    )
 
 
 def _dense_index_bsnd(
@@ -252,6 +284,7 @@ def _dense_index_bsnd(
     topk,
     query_chunk_size,
     head_chunk_size,
+    key_chunk_size,
 ):
     if query_index.dim() != 4 or weights.dim() != 3:
         raise ValueError("BSND dense Indexer expects model query [S, B, N, D] and weights [S, B, N].")
@@ -275,40 +308,15 @@ def _dense_index_bsnd(
     if not torch.equal(local_positions, local_positions[:1].expand_as(local_positions)):
         raise ValueError("BSND dense Indexer batches must share one query position plan.")
 
-    result = torch.full((batch_size, seq_len, int(topk)), -1, dtype=torch.int32, device=device)
-    if starts.numel() == 0:
-        return result
-    key = key_index[:, :, 0, :].float()
     block_end = starts + int(compression_ratio)
-    valid_blocks = (starts >= 0) & (block_end <= local_positions.max().item() + int(compression_ratio))
-    actual_topk = min(int(topk), starts.numel())
-    key_t = key.transpose(-1, -2).unsqueeze(1)
-    for begin in range(0, seq_len, int(query_chunk_size)):
-        end = min(begin + int(query_chunk_size), seq_len)
-        scores = torch.zeros((batch_size, end - begin, starts.numel()), dtype=torch.float32, device=device)
-        for head_begin in range(0, head_count, int(head_chunk_size)):
-            head_end = min(head_begin + int(head_chunk_size), head_count)
-            logits = torch.matmul(
-                query_index[begin:end].transpose(0, 1).contiguous()[:, :, head_begin:head_end].float(),
-                key_t,
-            )
-            scores.add_(
-                (
-                    torch.relu(logits)
-                    * weights[begin:end].transpose(0, 1).contiguous()[:, :, head_begin:head_end].float().unsqueeze(-1)
-                ).sum(dim=2)
-            )
-        visible = valid_blocks.view(1, 1, -1) & (
-            block_end.view(1, 1, -1) <= (local_positions[:, begin:end] + 1).unsqueeze(-1)
-        )
-        scores.masked_fill_(~visible, float("-inf"))
-        if actual_topk:
-            values, indices = torch.topk(scores, actual_topk, dim=-1)
-            indices = torch.where(torch.isfinite(values), indices, indices.new_full((), -1))
-            result[:, begin:end, :actual_topk] = indices.to(torch.int32)
-    return result
+    return _dense_index_chunks(
+        query_index.transpose(0, 1), key_index[:, :, 0, :], weights.transpose(0, 1),
+        local_positions, block_end, starts >= 0, topk, query_chunk_size, head_chunk_size,
+        key_chunk_size,
+    )
 
 
+@torch.no_grad()
 def build_deepseek_v4_dense_indexer_compact_indices(
     query_index,
     key_index,
@@ -321,7 +329,12 @@ def build_deepseek_v4_dense_indexer_compact_indices(
     query_chunk_size=64,
     head_chunk_size=8,
     layout="TND",
+    key_chunk_size=None,
 ):
+    """Select compact block ids. A positive key tile bounds the score workspace."""
+    key_chunk_size = int(key_chunk_size or 0)
+    if key_chunk_size < 0:
+        raise ValueError("Indexer key_chunk_size cannot be negative.")
     if int(topk) <= 0:
         raise ValueError("Indexer topk must be positive.")
     if int(query_chunk_size) <= 0 or int(head_chunk_size) <= 0:
@@ -335,9 +348,10 @@ def build_deepseek_v4_dense_indexer_compact_indices(
             block_starts,
             compression_ratio,
             cu_seqlens_global,
-            topk,
-            query_chunk_size,
-            head_chunk_size,
+            int(topk),
+            int(query_chunk_size),
+            int(head_chunk_size),
+            key_chunk_size,
         )
     if layout == "BSND":
         return _dense_index_bsnd(
@@ -348,9 +362,10 @@ def build_deepseek_v4_dense_indexer_compact_indices(
             block_starts,
             compression_ratio,
             cu_seqlens_global,
-            topk,
-            query_chunk_size,
-            head_chunk_size,
+            int(topk),
+            int(query_chunk_size),
+            int(head_chunk_size),
+            key_chunk_size,
         )
     raise ValueError(f"Unsupported dense Indexer layout: {layout}.")
 

@@ -3,6 +3,7 @@
 
 from dataclasses import dataclass, replace
 from enum import Enum, auto
+from functools import partial
 from typing import Optional, Union
 
 import torch
@@ -37,6 +38,7 @@ from mindspeed.core.context_parallel.deepseek_v4_context_parallel._static_csa im
     DeepSeekV4CPStaticCSAPlan,
 )
 from mindspeed.core.context_parallel.deepseek_v4_context_parallel._utils import normalize_cu_seqlens
+from mindspeed.core.tensor_parallel.csa_selection_replay import replay_csa_selection
 from mindspeed.core.transformer.custom_layers.transformer_engine import PTNorm
 
 from .compressor import get_compressor_spec
@@ -1016,6 +1018,14 @@ class DeepSeekV4SelfAttentionCP(MegatronModule):
                     # and Indexer Key preparation. Collectives stay on this stream.
                     query_index, weights = self._wait_indexer_query_weights(query_weights_pending)
                 use_fused_indexer = bool(getattr(args, "use_fused_lightning_indexer", False))
+                select = (
+                    run_deepseek_v4_right_aligned_fused_indexer
+                    if use_fused_indexer else build_deepseek_v4_dense_indexer_compact_indices
+                )
+                # Only integer selections cross the checkpoint boundary. The
+                # sparse Indexer loss needs fresh Q, gathered K and head weights.
+                if getattr(args, "deepseek_v4_cp_index_replay", False) and self.training:
+                    select = partial(replay_csa_selection, self, select)
                 if use_fused_indexer:
                     static_plan = getattr(runtime, "static_csa_plan", None)
                     if static_plan is not None and not (
@@ -1033,7 +1043,7 @@ class DeepSeekV4SelfAttentionCP(MegatronModule):
                         runtime.shared_cu_seqlens_global() if runtime.is_bsnd else runtime.cu_seqlens_global
                     )
                     with torch.no_grad():
-                        cmp = run_deepseek_v4_right_aligned_fused_indexer(
+                        cmp = select(
                             self.indexer,
                             hidden_for_compress,
                             query_index,
@@ -1068,7 +1078,7 @@ class DeepSeekV4SelfAttentionCP(MegatronModule):
                         seq_len=runtime.seq_len,
                     )
                 else:
-                    cmp = build_deepseek_v4_dense_indexer_compact_indices(
+                    cmp = select(
                         query_index,
                         key_index,
                         weights,
@@ -1078,6 +1088,7 @@ class DeepSeekV4SelfAttentionCP(MegatronModule):
                         runtime.cu_seqlens_global,
                         self.indexer.index_topk,
                         layout=runtime.layout,
+                        key_chunk_size=getattr(args, "deepseek_v4_cp_indexer_key_chunk_size", 0),
                     )
             # Defer the main KV dependency until after Indexer top-k, allowing
             # both Indexer projections and selection to hide its communication.

@@ -6,6 +6,10 @@ from functools import wraps
 import argparse
 import warnings
 from mindspeed.features_manager import FEATURES_LIST
+from mindspeed.features_manager.context_parallel.context_parallel_feature import (
+    add_deepseek_v4_selection_args,
+    validate_deepseek_v4_selection_args,
+)
 
 
 def extra_args_provider_decorator(extra_args_provider):
@@ -221,6 +225,7 @@ def _add_moe_args(parser):
 
 def _add_cp_args(parser):
     group = parser.add_argument_group(title='cp parallel')
+    add_deepseek_v4_selection_args(group)
     group.add_argument(
         '--context-parallel-algo',
         type=str,
@@ -611,6 +616,7 @@ def validate_args_wrapper(validate_args):
     def wrapper(args, defaults=None):
         if defaults is None:
             defaults = {}
+        validate_deepseek_v4_selection_args(args)
         if getattr(args, 'deepseek_v4_cp_static_csa', False):
             if args.context_parallel_algo != 'deepseek_v4_cp_algo' or args.context_parallel_size <= 1:
                 raise AssertionError(

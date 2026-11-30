@@ -6,6 +6,43 @@ from mindspeed.features_manager.feature import MindSpeedFeature
 from mindspeed.patch_utils import is_megatron_training_available
 
 
+def add_deepseek_v4_selection_args(group):
+    group.add_argument(
+        '--deepseek-v4-cp-index-replay', action='store_true',
+        help='Reuse CSA Top-K indices during full activation recomputation.',
+    )
+    group.add_argument(
+        '--deepseek-v4-cp-indexer-key-chunk-size', type=int, default=0,
+        help='Score this many compressed keys per tile in the unfused CSA Indexer (0 disables tiling).',
+    )
+
+
+def validate_deepseek_v4_selection_args(args):
+    replay = getattr(args, 'deepseek_v4_cp_index_replay', False)
+    chunk_size = getattr(args, 'deepseek_v4_cp_indexer_key_chunk_size', 0)
+    if chunk_size < 0:
+        raise ValueError('--deepseek-v4-cp-indexer-key-chunk-size must be nonnegative.')
+    if not (chunk_size or replay):
+        return
+    if args.context_parallel_algo != 'deepseek_v4_cp_algo' or args.context_parallel_size <= 1:
+        raise ValueError('CSA selection options require deepseek_v4_cp_algo and context parallel size > 1.')
+    if chunk_size and getattr(args, 'use_fused_lightning_indexer', False):
+        raise ValueError('--deepseek-v4-cp-indexer-key-chunk-size requires the unfused CSA Indexer.')
+    if replay:
+        if getattr(args, 'optimization_level', 2) < 2:
+            raise ValueError('--deepseek-v4-cp-index-replay requires --optimization-level 2 for the CP patch.')
+        if getattr(args, 'recompute_granularity', None) != 'full':
+            raise ValueError('--deepseek-v4-cp-index-replay requires --recompute-granularity full.')
+        if getattr(args, 'fp8', None) or getattr(args, 'fp4', None):
+            raise ValueError('--deepseek-v4-cp-index-replay requires the non-FP8/non-FP4 Megatron checkpoint.')
+
+
+def register_deepseek_v4_selection_patches(patch_manager, args):
+    if getattr(args, 'deepseek_v4_cp_index_replay', False):
+        from mindspeed.core.tensor_parallel.csa_selection_replay import checkpoint_index_replay_wrapper
+        patch_manager.register_patch('megatron.core.tensor_parallel.random.checkpoint', checkpoint_index_replay_wrapper)
+
+
 class ContextParallelFeature(MindSpeedFeature):
     def __init__(self):
         super().__init__('context-parallel-size')
@@ -18,6 +55,7 @@ class ContextParallelFeature(MindSpeedFeature):
 
     def register_args(self, parser: ArgumentParser):
         group = parser.add_argument_group(title=self.feature_name)
+        add_deepseek_v4_selection_args(group)
         group.add_argument(
             '--context-parallel-algo',
             type=str,
@@ -62,6 +100,7 @@ class ContextParallelFeature(MindSpeedFeature):
         group.add_argument("--megatron-cp-in-bnsd", action='store_true', help="Megatron CP in bnsd.")
 
     def validate_args(self, args):
+        validate_deepseek_v4_selection_args(args)
         if getattr(args, 'deepseek_v4_cp_static_csa', False):
             if args.context_parallel_algo != 'deepseek_v4_cp_algo' or args.context_parallel_size <= 1:
                 raise AssertionError(
@@ -169,6 +208,7 @@ class ContextParallelFeature(MindSpeedFeature):
             args.use_flash_attn = True
 
     def register_patches(self, patch_manager, args):
+        register_deepseek_v4_selection_patches(patch_manager, args)
         _use_cp = int(getattr(args, 'context_parallel_size', 1)) > 1
         _cp_algo = getattr(args, 'context_parallel_algo', 'megatron_cp_algo')
         _cp_expanded_by_2d_tp = getattr(args, 'tp_2d', False) and getattr(args, 'tp_y', 1) > 1
