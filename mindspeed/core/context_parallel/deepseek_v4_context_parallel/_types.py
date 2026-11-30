@@ -46,6 +46,8 @@ class DeepSeekV4CPPendingCompressedKV:
     seq_dim: int
     collective_state: _AsyncCollectiveStateProtocol
     resolved: Optional[DeepSeekV4CPCompressedKV] = None
+    local_for_backward: Optional[torch.Tensor] = None
+    cp_group: object = None
 
 
 @dataclass

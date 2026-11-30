@@ -54,6 +54,7 @@ from .cp_indexer import (
     should_use_deepseek_v4_cp_indexer_loss,
 )
 from .indexer import get_dsa_indexer_spec
+from .cp_query_projection import CSAQueryProjectionBackward
 from .indexer_loss import DSAIndexerLossLoggingHelper
 from .linear import LinearNoTP
 
@@ -723,7 +724,7 @@ class DeepSeekV4SelfAttentionCP(MegatronModule):
         kv[..., -self.rope_head_dim :] = apply_rotary_emb(kv[..., -self.rope_head_dim :], kv_freqs)
         return q.transpose(0, 1), kv.transpose(0, 1)
 
-    def _launch_indexer_query_weights(self, hidden_states, q_compressed, local_freqs):
+    def _launch_indexer_query_weights(self, hidden_states, q_compressed, local_freqs, projection=None):
         """Enqueue local Indexer projections without blocking the main compressor."""
         device = hidden_states.device
         producer = torch.npu.current_stream(device)
@@ -742,7 +743,8 @@ class DeepSeekV4SelfAttentionCP(MegatronModule):
                 tensor.record_stream(stream)
             # Preserve the caller's grad mode: checkpoint recomputation must
             # retain the projection-parameter graph for the Indexer KL loss.
-            query_index, weights = self.indexer.forward_query_weights(
+            project = self.indexer.forward_query_weights if projection is None else projection.forward
+            query_index, weights = project(
                 hidden_states, q_compressed, local_freqs,
             )
             completed = torch.npu.Event()
@@ -758,7 +760,7 @@ class DeepSeekV4SelfAttentionCP(MegatronModule):
         weights.record_stream(consumer)
         return query_index, weights
 
-    def _prepare_compressed_kv(self, runtime, source, freqs, ratio, indexer_query_inputs=None):
+    def _prepare_compressed_kv(self, runtime, source, freqs, ratio, indexer_query_inputs=None, projection=None):
         previous_ori = None
         previous_source = None
         if ratio > 1:
@@ -828,9 +830,10 @@ class DeepSeekV4SelfAttentionCP(MegatronModule):
             indexer_pending = launch_deepseek_v4_allgather_compressed_kv(
                 indexer_candidates,
                 indexer_compressed,
+                keep_local_for_backward=projection is not None,
             )
             if indexer_query_inputs is not None:
-                query_weights_pending = self._launch_indexer_query_weights(*indexer_query_inputs)
+                query_weights_pending = self._launch_indexer_query_weights(*indexer_query_inputs, projection=projection)
         # Issue the Indexer collective first so its keys can be consumed while
         # the main compressed-KV all-gather is still in flight.
         local_compressed = _CPCompressor(
@@ -839,7 +842,9 @@ class DeepSeekV4SelfAttentionCP(MegatronModule):
             not runtime.is_bsnd,
             prepared_candidate=shared_candidate,
         ).compress(candidates.candidate_blocks, candidates.compress_context)
-        pending = launch_deepseek_v4_allgather_compressed_kv(candidates, local_compressed)
+        pending = launch_deepseek_v4_allgather_compressed_kv(
+            candidates, local_compressed, keep_local_for_backward=projection is not None,
+        )
         return (
             previous_ori,
             previous_source,
@@ -958,6 +963,12 @@ class DeepSeekV4SelfAttentionCP(MegatronModule):
         block_starts = None
         query_index = key_index = weights = None
         previous_ori = previous_source = None
+        use_loss = self.indexer is not None and should_use_deepseek_v4_cp_indexer_loss(
+            self, args, float(getattr(args, "indexer_loss_coeff", 0.0)),
+        )
+        projection = None
+        if use_loss and getattr(args, "deepseek_v4_cp_backward_rs_overlap", False):
+            projection = CSAQueryProjectionBackward(self.indexer)
         if ratio > 1:
             indexer_query_inputs = None
             if self.indexer is not None and bool(getattr(args, "deepseek_v4_cp_indexer_query_overlap", False)):
@@ -983,13 +994,15 @@ class DeepSeekV4SelfAttentionCP(MegatronModule):
                 global_freqs if packed_seq_params is None else global_freqs,
                 ratio,
                 indexer_query_inputs=indexer_query_inputs,
+                projection=projection,
             )
             if self.indexer is not None:
                 if indexer_pending is None:
                     raise RuntimeError("C4A requires an indexer compressed-key path.")
                 if query_weights_pending is None:
                     # Keep the original single-compute-stream path for A/B runs.
-                    query_index, weights = self.indexer.forward_query_weights(
+                    project = self.indexer.forward_query_weights if projection is None else projection.forward
+                    query_index, weights = project(
                         hidden_for_compress.detach(),
                         q_compressed.detach(),
                         local_freqs,
@@ -1121,11 +1134,6 @@ class DeepSeekV4SelfAttentionCP(MegatronModule):
                 packed_seq_params is not None,
             )
 
-        use_loss = self.indexer is not None and should_use_deepseek_v4_cp_indexer_loss(
-            self,
-            args,
-            float(getattr(args, "indexer_loss_coeff", 0.0)),
-        )
         if use_loss:
             if runtime.is_bsnd:
                 query_index = query_index.transpose(0, 1).contiguous()
@@ -1176,6 +1184,7 @@ class DeepSeekV4SelfAttentionCP(MegatronModule):
             loss_coeff=getattr(args, "indexer_loss_coeff", 0.0),
             compacted_compressed_kv=compacted_kv,
             compacted_block_starts=block_starts,
+            backward_overlap=(pending, indexer_pending, projection) if projection is not None else None,
         )
         if runtime.is_bsnd:
             return output.transpose(0, 1).contiguous()

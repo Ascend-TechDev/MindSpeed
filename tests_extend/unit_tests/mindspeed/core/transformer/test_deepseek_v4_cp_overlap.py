@@ -265,14 +265,16 @@ class ScheduleHarness:
             "_as_float32": lambda tensor: tensor,
             "build_deepseek_v4_owned_runtime_metadata": lambda **kwargs: kwargs,
             "DeepSeekV4CPContextParallel": lambda **_kwargs: SimpleNamespace(forward=self.attention),
+            "CSAQueryProjectionBackward": lambda indexer: SimpleNamespace(forward=indexer.forward_query_weights),
         }
 
-    def launch(self, candidates, local):
+    def launch(self, candidates, local, *, keep_local_for_backward=False):
         self.case.assertIs(self.torch.npu.current, self.torch.npu.main)
         self.events.append("launch_" + local.name)
         self.case.assertIs(candidates.metadata, self.metadata)
         self.case.assertEqual(candidates.selected_indices, (0, 2))
-        pending = SimpleNamespace(name=local.name, waited=False, metadata=candidates.metadata)
+        pending = SimpleNamespace(name=local.name, waited=False, metadata=candidates.metadata,
+                                  keep_local_for_backward=keep_local_for_backward)
         self.pending[local.name] = pending
         return pending
 
@@ -379,6 +381,23 @@ class ScheduleHarness:
 
 
 class TestDeepSeekV4CPOverlap(unittest.TestCase):
+    def test_backward_overlap_passes_both_owners_only_with_indexer_loss(self):
+        for side_stream in (False, True):
+            for loss in (False, True):
+                with self.subTest(side_stream=side_stream, loss=loss):
+                    h = ScheduleHarness(self, overlap=side_stream, loss=loss)
+                    h.args.deepseek_v4_cp_backward_rs_overlap = True
+                    h.run()
+                    self.assertEqual(h.pending["main"].keep_local_for_backward, loss)
+                    self.assertEqual(h.pending["indexer"].keep_local_for_backward, loss)
+                    if loss:
+                        main, index, projection = h.inputs["backward_overlap"]
+                        self.assertIs(main, h.pending["main"])
+                        self.assertIs(index, h.pending["indexer"])
+                        self.assertIs(projection.forward, h.subject.indexer.forward_query_weights)
+                    else:
+                        self.assertIsNone(h.inputs["backward_overlap"])
+
     def test_csa_launch_wait_and_topk_order(self):
         for bsnd in (True, False):
             for fused in (True, False):

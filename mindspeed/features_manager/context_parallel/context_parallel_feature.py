@@ -8,6 +8,10 @@ from mindspeed.patch_utils import is_megatron_training_available
 
 def add_deepseek_v4_selection_args(group):
     group.add_argument(
+        '--deepseek-v4-cp-backward-rs-overlap', action='store_true',
+        help='Overlap the main KV and Indexer Key gradient reduce-scatters with CSA backward computation.',
+    )
+    group.add_argument(
         '--deepseek-v4-cp-index-replay', action='store_true',
         help='Reuse CSA Top-K indices during full activation recomputation.',
     )
@@ -19,13 +23,18 @@ def add_deepseek_v4_selection_args(group):
 
 def validate_deepseek_v4_selection_args(args):
     replay = getattr(args, 'deepseek_v4_cp_index_replay', False)
+    backward_overlap = getattr(args, 'deepseek_v4_cp_backward_rs_overlap', False)
     chunk_size = getattr(args, 'deepseek_v4_cp_indexer_key_chunk_size', 0)
     if chunk_size < 0:
         raise ValueError('--deepseek-v4-cp-indexer-key-chunk-size must be nonnegative.')
-    if not (chunk_size or replay):
+    if not (chunk_size or replay or backward_overlap):
         return
     if args.context_parallel_algo != 'deepseek_v4_cp_algo' or args.context_parallel_size <= 1:
         raise ValueError('CSA selection options require deepseek_v4_cp_algo and context parallel size > 1.')
+    if backward_overlap and not getattr(args, 'use_fused_lightning_indexer_loss', False):
+        raise ValueError('--deepseek-v4-cp-backward-rs-overlap requires --use-fused-lightning-indexer-loss.')
+    if backward_overlap and (getattr(args, 'fp8', None) or getattr(args, 'fp4', None)):
+        raise ValueError('--deepseek-v4-cp-backward-rs-overlap requires non-FP8/non-FP4 Indexer projections.')
     if chunk_size and getattr(args, 'use_fused_lightning_indexer', False):
         raise ValueError('--deepseek-v4-cp-indexer-key-chunk-size requires the unfused CSA Indexer.')
     if replay:

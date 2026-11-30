@@ -33,16 +33,17 @@ class LinearNoTP(torch.nn.Linear):
             lambda state_dict, prefix, *args, **kwargs: state_dict.pop(f"{prefix}_extra_state", None)
         )
 
-    def forward(self, input_: torch.Tensor) -> torch.Tensor:
+    def forward(self, input_: torch.Tensor, *, projection_parameters=None) -> torch.Tensor:
+        weight, bias = (self.weight, self.bias) if projection_parameters is None else projection_parameters
         args = get_args()
         if getattr(args, "fp8", None) and input_.dtype != torch.float32:
             from mindspeed.te.pytorch.fp8.recipes import matmul_fp8
 
-            output = matmul_fp8(input_, self.weight)
+            output = matmul_fp8(input_, weight)
         else:
-            output = torch.matmul(input_, self.weight.t())
-        if self.bias is not None:
-            output = output + self.bias
+            output = torch.matmul(input_, weight.t())
+        if bias is not None:
+            output = output + bias
         return output
 
     def _save_to_state_dict(self, destination, prefix, keep_vars):
