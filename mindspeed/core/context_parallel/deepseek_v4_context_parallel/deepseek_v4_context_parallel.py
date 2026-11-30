@@ -64,6 +64,7 @@ class DeepSeekV4CPContextParallel:
         loss_coeff: float = 1.0,
         compacted_compressed_kv=None,
         compacted_block_starts=None,
+        backward_overlap=None,
     ) -> torch.Tensor:
         """Apply DeepSeek-V4 context parallel attention."""
         use_indexer_loss = query_index is not None or key_index is not None or weights is not None
@@ -88,6 +89,7 @@ class DeepSeekV4CPContextParallel:
                 loss_coeff=loss_coeff,
                 compacted_compressed_kv=compacted_compressed_kv,
                 compacted_block_starts=compacted_block_starts,
+                backward_overlap=backward_overlap,
             )
         return run_deepseek_v4_cp_sparse_attention(
             q=q,
