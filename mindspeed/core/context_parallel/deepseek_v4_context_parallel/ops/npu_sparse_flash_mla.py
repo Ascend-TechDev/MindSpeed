@@ -627,6 +627,7 @@ def npu_sparse_flash_mla_with_indexer_loss_from_smla_inputs(
     layout_kv="TND",
     loss_tracker=None,
     loss_coeff=1.0,
+    backward_inputs=(),
 ):
     if cmp_ratio is None:
         raise ValueError("cmp_ratio is required.")
@@ -655,6 +656,7 @@ def npu_sparse_flash_mla_with_indexer_loss_from_smla_inputs(
         layout_kv=layout_kv,
         loss_tracker=loss_tracker,
         loss_coeff=loss_coeff,
+        backward_inputs=backward_inputs,
     )
 
 
@@ -693,6 +695,7 @@ def _npu_sparse_flash_mla_with_indexer_loss(
     layout_kv="TND",
     loss_tracker=None,
     loss_coeff=1.0,
+    backward_inputs=(),
 ):
     if query_index is None or key_index is None or weights is None:
         raise ValueError("SMLA with indexer loss requires query_index, key_index, and weights.")
@@ -719,6 +722,16 @@ def _npu_sparse_flash_mla_with_indexer_loss(
     )
     cmp_mask_mode = _resolve_cmp_mask_mode(cmp_kv is not None)
 
+    # The two local shards and real projection parameters receive direct
+    # gradients. Keep the private projection graph off the outer engine's
+    # edges, so returning None cannot re-run its custom ops with zero grads.
+    if backward_inputs:
+        plan, projection = backward_inputs[0]
+        backward_inputs = ((plan, projection, (query_index, weights)), *backward_inputs[1:])
+        cmp_kv = cmp_kv.detach()
+        key_index = key_index.detach()
+        query_index = query_index.detach()
+        weights = weights.detach()
     return _SparseFlashMlaWithIndexerLossFunction.apply(
         q,
         ori_kv,
@@ -748,6 +761,7 @@ def _npu_sparse_flash_mla_with_indexer_loss(
         layout_kv,
         loss_tracker,
         loss_coeff,
+        *backward_inputs,
     )
 
 
@@ -792,7 +806,13 @@ class _SparseFlashMlaWithIndexerLossFunction(torch.autograd.Function):
         layout_kv,
         loss_tracker,
         loss_coeff,
+        *backward_inputs,
     ):
+        ctx.backward_overlap = None
+        projection_outputs = (query_index, weights)
+        if backward_inputs:
+            plan, projection, projection_outputs = backward_inputs[0]
+            ctx.backward_overlap = (plan, projection)
         metadata = _ensure_metadata(
             metadata,
             q,
@@ -842,9 +862,9 @@ class _SparseFlashMlaWithIndexerLossFunction(torch.autograd.Function):
             ori_kv,
             cmp_kv,
             cmp_sparse_indices,
-            query_index,
+            projection_outputs[0],
             key_index,
-            weights,
+            projection_outputs[1],
             _optional_tensor(cu_seqlens_q, q),
             _optional_tensor(cu_seqlens_ori_kv, q),
             _optional_tensor(cu_seqlens_cmp_kv, q),
@@ -921,6 +941,10 @@ class _SparseFlashMlaWithIndexerLossFunction(torch.autograd.Function):
         if not torch.is_tensor(cmp_softmax_l1) or cmp_softmax_l1.numel() == 0:
             raise RuntimeError("SparseFlashMlaGrad did not return cmp_softmax_l1 for indexer loss.")
 
+        overlap = ctx.backward_overlap
+        if overlap is not None:
+            plan, projection = overlap
+            main_rs = plan.launch_main(dcmp_kv)
         query_index = normalize_dense_strides(query_index)
         key_index = normalize_dense_strides(key_index)
         weights = normalize_dense_strides(weights)
@@ -968,9 +992,16 @@ class _SparseFlashMlaWithIndexerLossFunction(torch.autograd.Function):
             grad_scale = _SparseFlashMlaWithIndexerLossFunction.indexer_grad_scale
         num_seqs = query_index.shape[0] if ctx.layout_q == "TND" else ctx.batch_size * ctx.max_seqlen_q
         indexer_grad_factor = grad_scale * ctx.loss_coeff / num_seqs
-        d_query_index = d_query_index * indexer_grad_factor
         d_key_index = d_key_index * indexer_grad_factor
+        if overlap is not None:
+            index_rs = plan.launch_index(d_key_index)
+        d_query_index = d_query_index * indexer_grad_factor
         d_weights = d_weights * indexer_grad_factor
+
+        if overlap is not None:
+            # These inputs belong to the private projection graph built in
+            # forward. Finish its parameter VJP while the second RS is in flight.
+            projection_grads = projection.backward(saved[4], saved[6], d_query_index, d_weights)
 
         if ctx.loss_tracker is not None:
             loss = _compute_indexer_loss(F.normalize(cmp_softmax_l1, p=1, dim=-1), indexer_softmax_out)
@@ -979,11 +1010,14 @@ class _SparseFlashMlaWithIndexerLossFunction(torch.autograd.Function):
         grads = [None] * 28
         grads[0] = dq
         grads[1] = dori_kv
-        grads[2] = dcmp_kv
-        grads[4] = d_query_index
-        grads[5] = d_key_index
-        grads[6] = d_weights
         grads[16] = dsinks if ctx.has_sinks else None
+        if overlap is not None:
+            grads.extend((None, main_rs.wait(), index_rs.wait(), *projection_grads))
+        else:
+            grads[2] = dcmp_kv
+            grads[4] = d_query_index
+            grads[5] = d_key_index
+            grads[6] = d_weights
         return tuple(grads)
 
 

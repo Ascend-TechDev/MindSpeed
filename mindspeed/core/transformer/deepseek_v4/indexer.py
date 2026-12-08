@@ -90,8 +90,14 @@ class DSAIndexer(MegatronModule):
             bias=False,
         )
 
-    def forward_query_weights(self, hidden_states, query_lora, freqs_cis, q_rope_preapplied=False):
-        q = rearrange(self.wq_b(query_lora), "s b (h d) -> s b h d", d=self.head_dim)
+    def forward_query_weights(self, hidden_states, query_lora, freqs_cis, q_rope_preapplied=False,
+                              projection_parameters=None):
+        def project(module, inputs):
+            if projection_parameters is None:
+                return module(inputs)
+            return module(inputs, projection_parameters=projection_parameters[module])
+
+        q = rearrange(project(self.wq_b, query_lora), "s b (h d) -> s b h d", d=self.head_dim)
         q = q.transpose(0, 1).contiguous()
         if not q_rope_preapplied:
             q[..., -self.rope_head_dim :] = apply_rotary_emb(q[..., -self.rope_head_dim :], freqs_cis)
@@ -99,7 +105,7 @@ class DSAIndexer(MegatronModule):
         source = hidden_states
         if source.shape[0] != q.shape[0]:
             source = source[-q.shape[0] :]
-        weights = self.weights_proj(source) * self.n_heads**-0.5 * self.softmax_scale
+        weights = project(self.weights_proj, source) * self.n_heads**-0.5 * self.softmax_scale
         return q, weights
 
     def forward_with_scores_compress(
@@ -113,6 +119,7 @@ class DSAIndexer(MegatronModule):
         compress_ratio=4,
         cmp_residual_k=None,
         return_scores=True,
+        cmp_residual_k_values=None,
     ):
         """Run the fused Lightning Indexer on model-layout tensors.
 
@@ -152,6 +159,7 @@ class DSAIndexer(MegatronModule):
             sparse_mode=3,
             cmp_ratio=int(compress_ratio),
             return_values=return_scores,
+            cmp_residual_k_values=cmp_residual_k_values,
         )
         if int(offset) != 0:
             indices = torch.where(

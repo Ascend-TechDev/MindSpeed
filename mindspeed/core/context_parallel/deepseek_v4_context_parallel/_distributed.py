@@ -231,14 +231,16 @@ class _AllGatherCompressedKVAsync(torch.autograd.Function):
             collective_state.completed = True
             return local_compressed
 
-        gathered = local_compressed.new_empty((cp_size, local_compressed.shape[0]) + tuple(local_compressed.shape[1:]))
-        output_views = [gathered[rank] for rank in range(cp_size)]
+        # Return the storage owner. Async writes to its slices can otherwise
+        # invalidate the custom autograd Function's returned view before backward.
+        gathered = local_compressed.new_empty((cp_size * ctx.local_first_dim, *local_compressed.shape[1:]))
+        output_views = [gathered.narrow(0, rank * ctx.local_first_dim, ctx.local_first_dim) for rank in range(cp_size)]
         collective_state.work = _all_gather_async(
             output_views,
             local_compressed.contiguous(),
             cp_group,
         )
-        return gathered.flatten(0, 1)
+        return gathered
 
     @staticmethod
     def backward(ctx, grad_output):
