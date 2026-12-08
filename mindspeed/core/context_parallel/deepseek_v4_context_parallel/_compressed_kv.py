@@ -433,6 +433,8 @@ def _mask_and_pad_local_compressed(
 def launch_deepseek_v4_allgather_compressed_kv(
     prepared_candidates: DeepSeekV4CPCompressionCandidates,
     local_compressed: torch.Tensor,
+    *,
+    keep_local_for_backward: bool = False,
 ) -> DeepSeekV4CPPendingCompressedKV:
     """Mask/pad local compressed KV and launch all-gather without waiting."""
     if not isinstance(prepared_candidates, DeepSeekV4CPCompressionCandidates):
@@ -459,6 +461,8 @@ def launch_deepseek_v4_allgather_compressed_kv(
         output_size=prepared_candidates.output_size,
         seq_dim=compress_context.seq_dim,
         collective_state=collective_state,
+        local_for_backward=local_compressed if keep_local_for_backward else None,
+        cp_group=prepared_candidates.cp_group,
     )
 
 

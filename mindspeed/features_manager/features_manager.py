@@ -10,7 +10,16 @@ class MindSpeedFeaturesManager:
     @classmethod
     def set_features_list(cls, features_list: List[MindSpeedFeature]):
         """Set features list"""
-        cls.FEATURES_LIST[:] = features_list
+        # Downstream frameworks can replace a feature with a subclass. Its
+        # companion features retain independent CLI, validation and patch hooks.
+        registered = list(features_list)
+        types = {type(feature) for feature in registered}
+        for feature in features_list:
+            for companion in getattr(feature, 'companion_features', ()):
+                if companion not in types:
+                    registered.append(companion())
+                    types.add(companion)
+        cls.FEATURES_LIST[:] = registered
 
     @classmethod
     def apply_features_pre_patches(cls, mindspeed_args):

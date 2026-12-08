@@ -3,6 +3,7 @@
 from typing import Optional
 
 import torch
+from ._backward_overlap import build_csa_backward_plan
 
 from ._smla_inputs import (
     align_deepseek_v4_cp_tensor,
@@ -102,6 +103,7 @@ def run_deepseek_v4_cp_sparse_attention_with_indexer_loss(
     loss_coeff: float = 1.0,
     compacted_compressed_kv=None,
     compacted_block_starts=None,
+    backward_overlap=None,
 ):
     """Run DeepSeek V4 CP C4A through SparseFlashMla with fused indexer loss."""
     if compression_ratio != 4:
@@ -135,6 +137,14 @@ def run_deepseek_v4_cp_sparse_attention_with_indexer_loss(
         key_seq_dim,
         tensor_name="key_index",
     )
+    backward_inputs = ()
+    if backward_overlap is not None:
+        main_pending, index_pending, projection = backward_overlap
+        plan = build_csa_backward_plan(main_pending, index_pending, smla_inputs.alignment)
+        backward_inputs = (
+            (plan, projection), main_pending.local_for_backward, index_pending.local_for_backward,
+            *projection.parameters,
+        )
     return npu_sparse_flash_mla_with_indexer_loss_from_smla_inputs(
         smla_inputs,
         query_index=query_index,
@@ -147,4 +157,5 @@ def run_deepseek_v4_cp_sparse_attention_with_indexer_loss(
         layout_kv=layout_kv,
         loss_tracker=loss_tracker,
         loss_coeff=loss_coeff,
+        backward_inputs=backward_inputs,
     )

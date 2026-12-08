@@ -6,7 +6,115 @@ from mindspeed.features_manager.feature import MindSpeedFeature
 from mindspeed.patch_utils import is_megatron_training_available
 
 
+def add_deepseek_v4_selection_args(group):
+    # Older downstream CP features may also call this public registration hook.
+    if '--deepseek-v4-cp-index-replay' in group._option_string_actions:
+        return
+    for name, description in (
+        ('deepseek-v4-cp-static-csa', 'Use fixed BSND layout plans for the fused CSA Indexer.'),
+        ('deepseek-v4-cp-index-replay', 'Reuse CSA Top-K indices during full activation recomputation.'),
+        ('deepseek-v4-cp-backward-rs-overlap', 'Overlap compressed KV gradient reduce-scatters with CSA backward.'),
+    ):
+        option = group.add_mutually_exclusive_group()
+        option.add_argument('--' + name, action='store_true', default=None,
+                            help=description + ' Enabled automatically for compatible CSA configurations.')
+        option.add_argument('--no-' + name, dest=name.replace('-', '_'), action='store_false', default=None,
+                            help='Disable this CSA optimization.')
+    group.add_argument(
+        '--deepseek-v4-cp-indexer-key-chunk-size', type=int, default=0,
+        help='Score this many compressed keys per tile in the unfused CSA Indexer (0 disables tiling).',
+    )
+
+
+def _uses_deepseek_v4_cp(args):
+    return (getattr(args, 'context_parallel_algo', None) == 'deepseek_v4_cp_algo'
+            and int(getattr(args, 'context_parallel_size', 1)) > 1)
+
+
+def _has_csa_indexer(args):
+    # The same guard builds the Indexer in DeepSeekV4SelfAttentionCP. The early
+    # patch parser can expose --compress-ratios as strings rather than integers.
+    ratios = getattr(args, 'compress_ratios', None)
+    if isinstance(ratios, (int, str)):
+        ratios = [ratios]
+    return bool(getattr(args, 'enable_dsa_indexer', False)) and (
+        ratios is None or any(str(ratio) == '4' for ratio in ratios)
+    )
+
+
+def _supports_index_replay(args):
+    return (_uses_deepseek_v4_cp(args)
+            and int(getattr(args, 'optimization_level', 2)) >= 2
+            and getattr(args, 'recompute_granularity', None) == 'full'
+            and not (getattr(args, 'fp8', None) or getattr(args, 'fp4', None)))
+
+
+def validate_deepseek_v4_selection_args(args):
+    cp = _uses_deepseek_v4_cp(args)
+    active = cp and _has_csa_indexer(args)
+    unquantized = not (getattr(args, 'fp8', None) or getattr(args, 'fp4', None))
+    for name, supported, requirement in (
+        ('deepseek_v4_cp_static_csa', cp and getattr(args, 'use_fused_lightning_indexer', False),
+         '--use-fused-lightning-indexer'),
+        ('deepseek_v4_cp_index_replay', _supports_index_replay(args),
+         '--recompute-granularity full, --optimization-level >= 2 and a non-FP8/non-FP4 checkpoint'),
+        ('deepseek_v4_cp_backward_rs_overlap',
+         cp and unquantized and getattr(args, 'use_fused_lightning_indexer_loss', False),
+         '--use-fused-lightning-indexer-loss and non-FP8/non-FP4 Indexer projections'),
+    ):
+        requested = getattr(args, name, None)
+        if requested and not supported:
+            raise ValueError(f"--{name.replace('_', '-')} requires deepseek_v4_cp_algo, CP > 1 and {requirement}.")
+        if requested is None:
+            requested = bool(active and supported)
+            if name == 'deepseek_v4_cp_backward_rs_overlap':
+                requested = requested and float(getattr(args, 'indexer_loss_coeff', 0.0) or 0.0) > 0
+        setattr(args, name, requested)
+
+    chunk_size = getattr(args, 'deepseek_v4_cp_indexer_key_chunk_size', 0)
+    if chunk_size < 0:
+        raise ValueError('--deepseek-v4-cp-indexer-key-chunk-size must be nonnegative.')
+    if chunk_size and not cp:
+        raise ValueError('CSA selection options require deepseek_v4_cp_algo and context parallel size > 1.')
+    if chunk_size and getattr(args, 'use_fused_lightning_indexer', False):
+        raise ValueError('--deepseek-v4-cp-indexer-key-chunk-size requires the unfused CSA Indexer.')
+
+
+def _should_patch_index_replay(args):
+    # Adaptor patch registration runs before training argument validation, with
+    # a separate Namespace. Apply the same eligibility rules to the raw options.
+    return (getattr(args, 'deepseek_v4_cp_index_replay', None) is not False
+            and _supports_index_replay(args) and _has_csa_indexer(args))
+
+
+def register_deepseek_v4_selection_patches(patch_manager, args):
+    if _should_patch_index_replay(args):
+        from mindspeed.core.tensor_parallel.csa_selection_replay import checkpoint_index_replay_wrapper
+        patch_manager.register_patch('megatron.core.tensor_parallel.random.checkpoint', checkpoint_index_replay_wrapper)
+
+
+class DeepSeekV4SelectionFeature(MindSpeedFeature):
+    """Register CSA policy even when a downstream feature replaces the CP CLI and patches."""
+
+    def __init__(self):
+        super().__init__('deepseek-v4-cp-index-replay')
+
+    def register_args(self, parser):
+        add_deepseek_v4_selection_args(parser.add_argument_group('DeepSeek V4 CSA'))
+
+    def validate_args(self, args):
+        validate_deepseek_v4_selection_args(args)
+
+    def is_need_apply(self, args):
+        return _should_patch_index_replay(args)
+
+    def register_patches(self, patch_manager, args):
+        register_deepseek_v4_selection_patches(patch_manager, args)
+
+
 class ContextParallelFeature(MindSpeedFeature):
+    companion_features = (DeepSeekV4SelectionFeature,)
+
     def __init__(self):
         super().__init__('context-parallel-size')
 
@@ -31,8 +139,6 @@ class ContextParallelFeature(MindSpeedFeature):
             ],
             help='context parallel algorithm',
         )
-
-        # ring context parallel
         group.add_argument('--cp-window-size', type=int, default=1)
         group.add_argument(
             '--attention-mask-type',
